@@ -175,6 +175,60 @@ closes to zero. A gap is never an exit code of its own — the verdict still com
 classes — but a report that does not say how much of the database it left out would be the
 false green this tool exists to prevent.
 
+## The population nobody classifies
+
+`uncovered` names a gap; a name is not a partition. The objects no ref reaches are not one
+population, and returning them as an undifferentiated row set leaves the reader's real question —
+*what does a `git gc` here delete, and what could still be recovered from it?* — without an answer.
+
+The partition is algebraic before it is empirical, and the algebra is one line. **If a tree is
+reachable from a ref then every blob inside it is reachable, so by contrapositive every tree that
+holds an unreachable blob is itself unreachable.** That turns the search: instead of parsing the
+whole object database, the pass parses only the trees `git fsck` already named, and asks each
+blob which parent trees hold it.
+
+| class | what it is | what ends it |
+|---|---|---|
+| `SUELTO` | no tree holds the blob at all | `git gc --prune` |
+| `ARBOL_SIN_COMMIT` | a tree holds it, but no commit reaches that tree — residue of a rewritten history (`filter-branch`, `filter-repo`, an orphaned stash tree) | prune, once the tree ages out |
+| `ARBOL_CON_COMMIT` | a commit holds it, but no ref reaches that commit — an amended or abandoned commit | the commit's own expiry takes the blob with it |
+| `SOLO_REFLOG` | only a reflog entry reaches it, so `fsck --no-reflogs` never names it | the reflog expires |
+
+Measured on the fixture — the only place this file takes a count from, per
+[AGENTS.md](AGENTS.md) invariant 7 — one blob of each shape, all three re-derivable on your
+machine because the fixture's dates are fixed:
+
+```
+fixture partition: SUELTO=1 · ARBOL_SIN_COMMIT=1 · ARBOL_CON_COMMIT=1 · total=3 · solo-reflog=0 · sin-clasificar=0
+fixture witness: SUELTO=blob:60eb1750 · ARBOL_SIN_COMMIT=blob:b6b71e98@tree:34bdbdd5 · ARBOL_CON_COMMIT=blob:0ac101a4@tree:d7a97d00
+```
+
+A partition defined by set arithmetic closes by construction, and a complement always sums to its
+total — so the sum is the one number that proves nothing. Three others do:
+
+- **The rule is a theorem, not a heuristic.** If tree `T` is reachable from a ref then every blob
+  in `T` is, so a blob with no unreachable parent tree is unreachable itself. The tree walk is
+  the contrapositive applied in bulk; it cannot produce a false `SUELTO`.
+- **Two enumerations agree.** The bracket between `git fsck --unreachable --no-reflogs` and the
+  object-database census minus the ref walk is printed as `solo-reflog` instead of being absorbed
+  into whichever bucket would hide it. `sin-clasificar` is what neither enumeration explains, and
+  the run prints a sample of it when it is not zero.
+- **Every class carries a witness.** One blob, its parent tree, the commit that still reaches it
+  and its size, in the report and in the receipt, so the class can be re-derived with `git
+  cat-file` and `git ls-tree` without trusting this tool. Read the `witness` line above the way a
+  reviewer would: blob `b6b71e98` sits in tree `34bdbdd5`, and `git rev-list --objects --all HEAD`
+  returns that tree zero times — so no commit any ref reaches holds it. Blob `0ac101a4` sits in
+  tree `d7a97d00` of commit `96412a15`, and the same walk returns that commit zero times — so the
+  commit is the dangling one, not the tree.
+
+The classes are not decorative. `SUELTO` is the one a tree-walking recovery cannot reach at all:
+there is no path to reconstruct, so `ls-tree` will never list those bytes under a name — they stay
+readable by object id, which is how this pass classifies them, and nothing else can name them.
+
+Counts in `uncovered` drift between runs — other processes keep writing to the database while it
+is being measured — so the durable claim is the identity (four disjoint classes, one unexplained
+residual, printed as zero or sampled), not the integer.
+
 ## Exemptions, by content address
 
 An audit that cannot be run on its own repository is an opinion, not an instrument. The
@@ -214,7 +268,7 @@ on is clean by construction.
 | `--json` | machine-readable report on stdout |
 | `--rescue-dir PATH` | copy rescuable blobs outside the object database (see [Rescue](#rescue)) |
 | `--receipt PATH` | write the deterministic pre-GC receipt (see [Receipt](#receipt-before-you-delete-anything)) |
-| `--unreachable` | also scan objects no ref reaches — dropped stashes, dangling blobs |
+| `--unreachable` | also scan objects no ref reaches — dropped stashes, dangling blobs — and partition them into four classes (see [The population nobody classifies](#the-population-nobody-classifies)) |
 | `--scan-history` | read the blobs outside `HEAD` that no path row can name, and fail on a credential among them — see [below](#the-blob-that-no-path-can-name) |
 | `--exclude-ref GLOB` | leave out refs matching a glob, repeatable; noise dropped, secrets kept — see [below](#repositories-driven-by-an-agent-runtime) |
 | `--allow-excluded-secrets` | with `--exclude-ref`, also drop secrets from those refs (declared in `scope`) |
@@ -302,7 +356,9 @@ The report never claims more than it measured:
   identical bytes are reported once, under one of the two. It never hides a secret; it may
   name it under its twin path.
 - `--unreachable` adds a `git fsck` pass for objects no ref reaches at all (dropped stashes,
-  dangling blobs). It is off by default because it is the slowest pass.
+  dangling blobs), and classifies every blob it finds with a witness — see
+  [The population nobody classifies](#the-population-nobody-classifies). It is off by default
+  because it is the slowest pass.
 - `STRATA` dates the ref rows against one declared reference and states the partition; when
   the per-tip listing was skipped it reads `NO_MEDIDO` instead of a zero — see
   [Age strata](#age-strata).
@@ -391,7 +447,7 @@ As a `pre-commit` hook, add to `.pre-commit-config.yaml`:
 
 ```yaml
 - repo: https://github.com/alexisromtz-lab/git-complement-audit
-  rev: v1.5.0
+  rev: v1.6.0
   hooks:
     - id: git-complement-audit
 ```
@@ -400,11 +456,14 @@ As a `pre-commit` hook, add to `.pre-commit-config.yaml`:
 
 `CITATION.cff` and `.zenodo.json` travel in the repository and inside the built
 distribution, and both name the version they describe. Cite the version you ran, not the
-idea: a report produced by 1.5.0 and a report produced by an older tag are different
+idea: a report produced by 1.6.0 and a report produced by an older tag are different
 instruments with the same name.
 
-The 1.5.0 deposit is archived at Zenodo as `10.5281/zenodo.24575076`; `CITATION.cff`
-carries the same identifier, and `tests/test_audit.py` fails if the two surfaces disagree.
+The 1.5.0 deposit is archived at Zenodo as `10.5281/zenodo.24575076`, and both citation
+surfaces name it; `tests/test_audit.py` fails if they disagree with the declared version. A DOI
+is minted by a deposit and cannot be minted from here, so no identifier exists yet for 1.6.0 —
+until it does, the citable object for this release is the tag, `v1.6.0`, and `CITATION.cff` says
+so rather than reusing an identifier that names different bytes.
 
 ## Verify the instrument
 
@@ -418,9 +477,11 @@ still exists in `HEAD`, one dangling secret — audits it every way the flags al
 exemption and withdraws it, rescues it, and checks the result:
 
 ```
-SELF-TEST passed: 89 checks on a synthetic repository
+SELF-TEST passed: 96 checks on a synthetic repository
 fixture classes: MOVED=1 · ORPHAN_CODE=3 · ORPHAN_SECRET_RISK=2 · ORPHAN_DOC=1 · RESIDUE=1 · HISTORY_SECRET_RISK=0 · EXEMPT_SECRET=0
 fixture closure: odb-blobs=12 = head=3 + complement=9 + uncovered=0
+fixture partition: SUELTO=1 · ARBOL_SIN_COMMIT=1 · ARBOL_CON_COMMIT=1 · total=3 · solo-reflog=0 · sin-clasificar=0
+fixture witness: SUELTO=blob:60eb1750 · ARBOL_SIN_COMMIT=blob:b6b71e98@tree:34bdbdd5 · ARBOL_CON_COMMIT=blob:0ac101a4@tree:d7a97d00
 fixture strata: live<=30d=1 · recent31-90d=2 · stale>90d=5 · history-only=0 of 8 ref rows, as-of HEAD 1767225600
 fixture refs: live<=30d=1 · recent31-90d=1 · stale>90d=1 of 3 ref(s)
 fixture verdict: RC 1 · rescue 6 files re-hashed · receipt byte-identical · clean RC 0 · invalid RC 2

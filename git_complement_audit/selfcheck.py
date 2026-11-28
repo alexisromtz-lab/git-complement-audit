@@ -253,6 +253,55 @@ def run() -> int:
               "reachable from no ref" in engine.render(strict)
               and "uncovered=%d" % named_by_pass in engine.render(strict))
 
+        # A count nobody can re-derive is not a partition, so the fixture carries one blob of
+        # each shape: loose (DANGLING_SECRET, no tree holds it), planted into a tree no commit
+        # has, and planted into the tree of a dangling commit no ref reaches. The witness of
+        # each class must check out in git, blob by blob.
+        fixture_env = {
+            "GIT_INDEX_FILE": str(repo / ".git" / "self-test.index"),
+            "GIT_AUTHOR_DATE": FIXTURE_DATE,
+            "GIT_COMMITTER_DATE": FIXTURE_DATE,
+        }
+        for shape in ("sin_commit", "con_commit"):
+            engine.git(repo, "read-tree", "--empty", env=fixture_env)
+            blob = engine.git(
+                repo, "hash-object", "-w", "--stdin", input=shape + "\n", env=fixture_env
+            ).strip()
+            engine.git(
+                repo,
+                "update-index", "--add", "--cacheinfo",
+                "100644,%s,%s/%s.txt" % (blob, shape, shape),
+                env=fixture_env,
+            )
+            tree = engine.git(repo, "write-tree", env=fixture_env).strip()
+            if shape == "con_commit":
+                engine.git(repo, "commit-tree", tree, "-m", shape, env=fixture_env)
+        shaped = engine.audit(repo, include_unreachable=True)
+        part = dict(shaped["partition"], **shaped["closure"]["partition"])
+        check("partition: three classes and a witness each",
+              part["blobs"] == {engine.SUELTO: 1, engine.ARBOL_SIN_COMMIT: 1, engine.ARBOL_CON_COMMIT: 1}
+              and part["total"] == 3
+              and sum(part["blobs"].values()) == part["total"])
+        check("partition: the classes account for every blob the pass scanned",
+              part["total"] == shaped["universe"]["unreachable_scanned"] == len(
+                  [f for f in shaped["findings"] if f["root"] == "unreachable"]))
+        check("partition: two enumerations of the same gap agree",
+              part["walk_gap"] == part["total"] + part["solo_reflog"] + part["sin_clasificar"]
+              and part["sin_clasificar"] == 0)
+        check("partition: the loose witness is held by no tree",
+              part["witness"][engine.SUELTO]["parent_tree"] is None)
+        held = part["witness"][engine.ARBOL_SIN_COMMIT]
+        check("partition: the tree-only witness is a tree that really holds its blob",
+              engine.git(repo, "cat-file", "-t", held["parent_tree"]).strip() == "tree"
+              and held["blob"] in engine.git(repo, "ls-tree", "-r", held["parent_tree"]))
+        kept = part["witness"][engine.ARBOL_CON_COMMIT]
+        check("partition: the dangling-commit witness names the commit that still reaches it",
+              engine.git(repo, "cat-file", "-t", kept["commit"]).strip() == "commit"
+              and kept["commit"] != shaped["repo"]["head"])
+        check("partition: the render publishes the partition it measured",
+              "PARTICION SUELTO=1 · ARBOL_SIN_COMMIT=1 · ARBOL_CON_COMMIT=1 · total=3"
+              in engine.render(shaped))
+
         counts_by_object = report["universe"]
         check("blobs outside HEAD count per object, not per path",
               counts_by_object["blobs_outside_head"]
@@ -414,6 +463,32 @@ def run() -> int:
             wide["closure"]["head_blobs"],
             wide["closure"]["covered_blobs"],
             wide["closure"]["uncovered_blobs"],
+        )
+    )
+    print(
+        "fixture partition: %s · total=%d · solo-reflog=%d · sin-clasificar=%d"
+        % (
+            " · ".join(
+                "%s=%d" % (kind, shaped["partition"]["blobs"][kind])
+                for kind in (engine.SUELTO, engine.ARBOL_SIN_COMMIT, engine.ARBOL_CON_COMMIT)
+            ),
+            shaped["partition"]["total"],
+            shaped["closure"]["partition"]["solo_reflog"],
+            shaped["closure"]["partition"]["sin_clasificar"],
+        )
+    )
+    print(
+        "fixture witness: %s"
+        % " · ".join(
+            "%s=blob:%s%s"
+            % (
+                kind,
+                shaped["partition"]["witness"][kind]["blob"][:8],
+                "@tree:" + shaped["partition"]["witness"][kind]["parent_tree"][:8]
+                if shaped["partition"]["witness"][kind]["parent_tree"]
+                else "",
+            )
+            for kind in (engine.SUELTO, engine.ARBOL_SIN_COMMIT, engine.ARBOL_CON_COMMIT)
         )
     )
     print(

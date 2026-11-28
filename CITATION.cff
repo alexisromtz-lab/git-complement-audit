@@ -17,9 +17,11 @@ authors:
 type: software
 license: MIT
 repository-code: "https://github.com/alexisromtz-lab/git-complement-audit"
+# Minted by the 1.5.0 deposit. A DOI is created by a deposit and names those bytes, so it is
+# not reused here: for 1.6.0 the citable object is the tag v1.6.0 until its own deposit exists.
 doi: "10.5281/zenodo.24575076"
-version: "1.5.0"
-date-released: "2026-11-26"
+version: "1.6.0"
+date-released: "2026-11-29"
 keywords:
   - git
   - orphans
