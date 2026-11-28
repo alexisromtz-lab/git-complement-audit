@@ -8,6 +8,7 @@ missing file.
 
 from __future__ import annotations
 
+import collections
 import fnmatch
 import hashlib
 import json
@@ -39,6 +40,20 @@ FAILING = (ORPHAN_CODE, ORPHAN_SECRET_RISK, HISTORY_SECRET_RISK)
 # An exemption is only ever granted to a claim of danger. A blob that is *absent* from
 # HEAD is evidence of loss, and no declaration in the audited repository may quiet it.
 EXEMPTABLE = (ORPHAN_SECRET_RISK, HISTORY_SECRET_RISK)
+
+# The unreachable population is not a number, it is a partition. A blob no ref reaches can
+# only live in trees no ref reaches — if the tree were reachable, the blob would be — so the
+# search space is what `git fsck --unreachable` names, not the whole database. Three shapes
+# exhaust it, and the fourth bucket is the one fsck does not see: reflog-only.
+SUELTO = "SUELTO"
+ARBOL_SIN_COMMIT = "ARBOL_SIN_COMMIT"
+ARBOL_CON_COMMIT = "ARBOL_CON_COMMIT"
+PARTITION_RULE = (
+    "un blob fuera de HEAD solo puede estar en arboles fuera de HEAD (si el arbol fuera "
+    "alcanzable el blob tambien lo seria): por contrapositivo se recorren los arboles que "
+    "fsck declara, no la base entera; el blob se clasifica por sus arboles padre, con "
+    "SUELTO cuando no tiene ninguno"
+)
 
 CODE_EXTENSIONS = frozenset(
     {
@@ -275,6 +290,144 @@ def _all_blob_ids(repo) -> set[str]:
     out = git(repo, "cat-file", "--batch-all-objects", "--batch-check")
     rows = (line.split() for line in out.splitlines())
     return {row[0] for row in rows if len(row) == 3 and row[1] == "blob"}
+
+
+def _raw_objects(repo, oids) -> dict[str, bytes]:
+    """Whole object bodies for many ids in one process, untruncated: a tree must be parsed."""
+    if not oids:
+        return {}
+    payload = "".join(oid + "\n" for oid in oids).encode("utf-8")
+    out = git(repo, "cat-file", "--batch", input=payload, text=False)
+    bodies: dict[str, bytes] = {}
+    cursor = 0
+    while cursor < len(out):
+        newline = out.find(b"\n", cursor)
+        if newline < 0:
+            break
+        header = out[cursor:newline].split()
+        cursor = newline + 1
+        if len(header) != 3:
+            continue
+        size = int(header[2])
+        bodies[header[0].decode("ascii")] = out[cursor:cursor + size]
+        cursor += size + 1
+    return bodies
+
+
+def _tree_entries(body: bytes, width: int) -> tuple[list[str], list[str]]:
+    """Raw tree body -> (subtree oids, blob oids). `width` is the raw object-name width."""
+    subtrees: list[str] = []
+    blobs: list[str] = []
+    cursor = 0
+    while cursor < len(body):
+        space = body.index(b" ", cursor)
+        zero = body.index(b"\0", space)
+        mode = body[cursor:space]
+        oid = body[zero + 1:zero + 1 + width].hex()
+        cursor = zero + 1 + width
+        if mode in (b"40000", b"040000"):
+            subtrees.append(oid)
+        elif mode in (b"100644", b"100755", b"120000"):
+            blobs.append(oid)
+    return subtrees, blobs
+
+
+def _reflog_reachable(repo) -> set[str]:
+    """Objects a reflog still points at: the population fsck --no-reflogs cannot name."""
+    out = git_maybe(repo, "rev-list", "--objects", "--all", "--reflog") or ""
+    return {line.split()[0] for line in out.splitlines() if line}
+
+
+def _unreachable_kinds(repo) -> dict[str, set[str]]:
+    """`git fsck --unreachable` as {type: {oid}}: refs and HEAD roots only, reflogs excluded."""
+    listing = git_maybe(repo, "fsck", "--unreachable", "--no-reflogs", "--no-progress") or ""
+    kinds: dict[str, set[str]] = {}
+    for line in listing.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == "unreachable":
+            kinds.setdefault(parts[1], set()).add(parts[2])
+    return kinds
+
+
+def _unreachable_partition(repo, kinds, width: int = 20) -> dict:
+    """Classify every unreachable blob by the trees that hold it, and carry a witness per class.
+
+    The counts alone would be a partition by construction, so each class ships one witness a
+    reader can re-derive: the blob, the tree that holds it, and — for a dangling commit — the
+    commit whose root tree still reaches it. `sin_clasificar` is the interesting number: it is
+    what fsck failed to name and the reflog walk cannot explain.
+    """
+    tree_oids = sorted(kinds.get("tree", ()))
+    commit_oids = sorted(kinds.get("commit", ()))
+    bodies = _raw_objects(repo, tree_oids + commit_oids)
+    subtrees: dict[str, list[str]] = {}
+    holders: dict[str, list[str]] = {}
+    for oid in tree_oids:
+        body = bodies.get(oid)
+        if body is None:
+            continue
+        children, blobs = _tree_entries(body, width)
+        subtrees[oid] = children
+        for blob in blobs:
+            holders.setdefault(blob, []).append(oid)
+    roots: dict[str, str] = {}
+    for oid in commit_oids:
+        for line in (bodies.get(oid) or b"").split(b"\n"):
+            if line.startswith(b"tree "):
+                roots[line[5:5 + 2 * width].decode("ascii")] = oid
+                break
+    reached_by: dict[str, str] = {}
+    pending = [(tree, roots[tree]) for tree in roots if tree in subtrees]
+    while pending:
+        tree, commit = pending.pop()
+        if tree in reached_by:
+            continue
+        reached_by[tree] = commit
+        pending.extend((child, commit) for child in subtrees.get(tree, ()))
+    blobs_in = kinds.get("blob", set())
+    counts = {SUELTO: 0, ARBOL_SIN_COMMIT: 0, ARBOL_CON_COMMIT: 0}
+    # A histogram, so the tally of a bucket nobody has is not written as a measurement: the
+    # zero a `Counter` returns for an absent key is never read here, it is incremented.
+    parents_per_blob: collections.Counter[int] = collections.Counter()
+    witness: dict[str, dict] = {}
+    for blob in sorted(blobs_in):
+        parents = holders.get(blob, ())
+        parents_per_blob[len(parents)] += 1
+        if not parents:
+            counts[SUELTO] += 1
+            witness.setdefault(SUELTO, {"blob": blob, "parent_tree": None, "commit": None})
+            continue
+        with_commit = [parent for parent in parents if parent in reached_by]
+        if with_commit:
+            counts[ARBOL_CON_COMMIT] += 1
+            witness.setdefault(
+                ARBOL_CON_COMMIT,
+                {"blob": blob, "parent_tree": with_commit[0], "commit": reached_by[with_commit[0]]},
+            )
+        else:
+            counts[ARBOL_SIN_COMMIT] += 1
+            witness.setdefault(
+                ARBOL_SIN_COMMIT, {"blob": blob, "parent_tree": parents[0], "commit": None}
+            )
+    # A witness whose size could not be read is not a witness of size zero: `None` says the
+    # measurement did not happen, and 0 would read as an empty blob.
+    known = _object_types(repo, [row["blob"] for row in witness.values()])
+    for row in witness.values():
+        row["size"] = known[row["blob"]][1] if row["blob"] in known else None
+    return {
+        "rule": PARTITION_RULE,
+        "blobs": counts,
+        "total": sum(counts.values()),
+        "trees": {
+            "total": len(tree_oids),
+            "under_commit": len(reached_by),
+            "without_commit": len(tree_oids) - len(reached_by),
+        },
+        "commits": len(commit_oids),
+        "commit_roots": len(roots),
+        "parents_per_blob": {str(key): value for key, value in sorted(parents_per_blob.items())},
+        "witness": witness,
+    }
 
 
 def _ref_rows(repo) -> list[tuple[str, str, str, str, str, str]]:
@@ -622,19 +775,19 @@ def audit(
             )
 
     unreachable = 0
+    partition = None
     if include_unreachable:
-        listing = git_maybe(root, "fsck", "--unreachable", "--no-reflogs", "--no-progress") or ""
-        for line in listing.splitlines():
-            parts = line.split()
-            if len(parts) != 3 or parts[1] != "blob":
-                continue
-            oid = parts[2]
+        kinds = _unreachable_kinds(root)
+        width = len(fmt) // 2 if fmt == "sha256" else 20
+        partition = _unreachable_partition(root, kinds, width)
+        blobs = sorted(kinds.get("blob", ()))
+        contents = _contents(root, blobs)
+        for oid in blobs:
             unreachable += 1
             path = "@unreachable/" + oid
-            content = git(root, "cat-file", "blob", oid, text=False)[:SNIFF_BYTES]
             findings.append(
                 {
-                    "class": ORPHAN_SECRET_RISK if looks_secret(content) else RESIDUE,
+                    "class": ORPHAN_SECRET_RISK if looks_secret(contents.get(oid, b"")) else RESIDUE,
                     "path": path,
                     "oid": oid,
                     "root": "unreachable",
@@ -666,7 +819,9 @@ def audit(
     # the repository it claims to measure. The gap can only be objects no ref reaches, which
     # --unreachable names; it is published either way, and it never invents a fourth exit code.
     database = _all_blob_ids(root)
-    covered = set(outside_head) | {f["oid"] for f in findings if f["root"] == "unreachable"}
+    walk_gap = database - head_oids - set(outside_head)
+    named_unreachable = {f["oid"] for f in findings if f["root"] == "unreachable"}
+    covered = set(outside_head) | named_unreachable
     uncovered = sorted(database - head_oids - covered)
     closure = {
         "odb_blobs": len(database),
@@ -675,6 +830,23 @@ def audit(
         "uncovered_blobs": len(uncovered),
         "uncovered_sample": [oid[:12] for oid in uncovered[:8]],
     }
+    if partition is not None:
+        # Two enumerations of the same gap: fsck names objects, rev-list reaches them from
+        # refs. What fsck misses is explained by the reflog or it is not explained at all —
+        # `sin_clasificar` is what is left, and a non-zero there is a defect of the metric,
+        # not of the repository.
+        reflog_hits = (_reflog_reachable(root) & database) - set(outside_head) - head_oids
+        reflog_only = reflog_hits - named_unreachable
+        residue = walk_gap - named_unreachable - reflog_only
+        closure["partition"] = {
+            "blobs": partition["blobs"],
+            "total": partition["total"],
+            "walk_gap": len(walk_gap),
+            "solo_reflog": len(reflog_only),
+            "reflog_holds": len(reflog_hits & named_unreachable),
+            "sin_clasificar": len(residue),
+            "sample_sin_clasificar": sorted(oid[:12] for oid in residue)[:8],
+        }
 
     # An exemption is granted to a claim of danger, by content address, and only after the
     # claim has been made: the class it replaces stays recorded so the act is auditable.
@@ -752,6 +924,7 @@ def audit(
         "exemptions": exemptions,
         "age_strata": strata,
         "closure": closure,
+        "partition": partition,
         "findings": findings,
     }
 
@@ -840,6 +1013,7 @@ def receipt(repo, report: dict, path) -> str:
         "exemptions": report["exemptions"],
         "age_strata": report["age_strata"],
         "closure": report["closure"],
+        "partition": report.get("partition"),
         "findings": findings,
     }
     payload = json.dumps(document, indent=2, sort_keys=True) + "\n"
@@ -917,6 +1091,23 @@ def render(report: dict) -> str:
         ),
         "CLASSES   %s" % " · ".join("%s=%d" % (kind, counts[kind]) for kind in CLASSES),
     ]
+    part = (closure or {}).get("partition")
+    if part:
+        lines.append(
+            "PARTICION %s · total=%d · solo-reflog=%d · reflog-holds=%d ·"
+            " sin-clasificar=%d of %d blob(s) no ref reaches"
+            % (
+                " · ".join(
+                    "%s=%d" % (kind, part["blobs"][kind])
+                    for kind in (SUELTO, ARBOL_SIN_COMMIT, ARBOL_CON_COMMIT)
+                ),
+                part["total"],
+                part["solo_reflog"],
+                part["reflog_holds"],
+                part["sin_clasificar"],
+                part["walk_gap"],
+            )
+        )
     strata = report.get("age_strata") or {}
     if strata.get("state") == "MEASURED" and strata["rows"]:
         lines.append(

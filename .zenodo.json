@@ -4,8 +4,8 @@
   "upload_type": "software",
   "license": "MIT",
   "access_right": "open",
-  "version": "1.5.0",
-  "publication_date": "2026-11-26",
+  "version": "1.6.0",
+  "publication_date": "2026-11-29",
   "creators": [
     {
       "name": "Román Martínez, José Alexis",
@@ -27,5 +27,5 @@
       "scheme": "url"
     }
   ],
-  "notes": "Deposited from https://github.com/alexisromtz-lab/git-complement-audit at tag v1.5.0."
+  "notes": "Deposited from https://github.com/alexisromtz-lab/git-complement-audit at tag v1.6.0."
 }
