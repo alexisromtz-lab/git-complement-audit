@@ -1,0 +1,27 @@
+# La compuerta vive en frontera-runner y se referencia por pin: aqui no se copia.
+# No sustituye a complement-audit.yml, que mide el complemento; esto mide otra cosa:
+# si el PR agrega un cero implicito —un `.get(clave, 0)`— que pueda leerse como
+# metrica medida cuando en realidad es un valor por defecto.
+name: ceros
+
+# Un solo disparador: la base de un PR tiene sha; un dispatch no, y una compuerta que
+# no sabe contra que resta no publica un veredicto, publica una conjetura.
+on:
+  pull_request:
+
+jobs:
+  ceros:
+    uses: alexisromtz-lab/frontera-runner/.github/workflows/reusable-ceros.yml@v0.2.2
+    with:
+      # `roots` no es una metrica del repo: es un acumulador de fecha maxima por oid,
+      # `roots[oid] = max(roots.get(oid, 0), int(date))`, donde el cero es el elemento
+      # neutro del maximo y no una medicion. Se declara esa clase —una expresion por
+      # linea, porque lleva coma dentro y `permitidos` se parte por comas.
+      #
+      # NO se declara `int((outside or "0").strip().splitlines()[0] or 0)`
+      # (git_complement_audit/engine.py:725): ese cero puede significar «no hubo
+      # commits fuera de HEAD» o «no se midio», y esa ambiguedad es exactamente lo que
+      # esta compuerta existe para no dejar pasar.
+      permitir: |
+        roots.get(oid, 0)
+        roots.get(peeled, 0)
