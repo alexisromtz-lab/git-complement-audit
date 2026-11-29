@@ -41,3 +41,31 @@ jobs:
           name: complement-receipt
           path: complement-receipt.json
           if-no-files-found: ignore
+
+  prune-action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The action is the distribution surface: if it cannot install itself from the pinned
+      # ref and sign a plan, a caller's three lines do not work either.
+      - id: plan
+        uses: ./
+        with:
+          command: prune-plan
+          plan: prune-plan.json
+          older-than: "30"
+      - if: always()
+        run: |
+          test -f prune-plan.json
+          python -c 'import json; d=json.load(open("prune-plan.json")); assert d["kind"]=="prune-plan" and len(d["body_sha256"])==64; print("signed plan", d["body_sha256"][:12], "rows", len(d["plan"]))'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: prune-plan
+          path: prune-plan.json
+          if-no-files-found: ignore

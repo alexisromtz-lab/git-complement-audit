@@ -104,7 +104,7 @@ it is something to revoke, which is why it is a failing class the rescue refuses
 | code | meaning |
 |---|---|
 | `0` | nothing outside `HEAD` needs a rescue — no orphaned code, no secret risk, no history credential |
-| `1` | orphaned code, secret risk or history credential found (docs and residue alone do not fail) |
+| `1` | orphaned code, secret risk or history credential found (docs and residue alone do not fail), or a prune plan not honored |
 | `2` | not a repository, or invalid arguments — never a silent zero |
 
 ## Why two readings
@@ -275,6 +275,10 @@ on is clean by construction.
 | `--ignore-file PATH` | exemption file of declared blob ids (default: `.git-complement-audit-ignore` at the repository root, if present) — see [Exemptions](#exemptions-by-content-address) |
 | `--ref-tips N` | list every path of each ref tip while tips ≤ N (default 200) |
 | `--as-of DATE` | date the age strata against `DATE` — unix seconds, `YYYY-MM-DD` or ISO 8601; default: the committer date of `HEAD` (see [Age strata](#age-strata)) |
+| `--prune-plan PATH` | write a signed plan of the refs a caller may delete, keyed by object id (see [Certify the prune](#certify-the-prune-by-object-id)) |
+| `--prune-census PATH --plan PATH` | write the census that certifies a plan: the refs again, plus every planned object probed |
+| `--verify-prune --plan PATH` | rule on a plan against the repository, or against `--census PATH` alone |
+| `--base REF` `--older-than DAYS` `--keep GLOB` `--ref-prefix PREFIX` `--include-unmerged` | the scope of a prune plan — base (default `HEAD`), age (default 30 d), protected globs, ref namespaces (default `refs/heads/`), and whether unmerged tips may be planned |
 | `--no-worktrees` | ignore detached worktree HEADs |
 | `--quiet` | print nothing unless the contract breaks |
 | `--self-test` | build the fixture and verify the instrument |
@@ -432,6 +436,50 @@ The receipt is deterministic — same repository, same bytes, no timestamps — 
 committed or stored next to a backup and compared afterwards. It records the head, the
 declared scope, the counts per class, and the SHA-256 of every blob that was outside `HEAD`.
 
+## Certify the prune by object id
+
+`git branch -D <name>` resolves the name at the instant it runs; a cleanup measured earlier
+resolved it earlier, and between the two the name can move. Then the commit deleted is not the
+one that was read. Three flags take the name out of the decision:
+
+```bash
+git-complement-audit . --prune-plan plan.json                            # what may be deleted
+git update-ref -d refs/heads/old-work                                     # the operator deletes
+git-complement-audit . --prune-census census.json --plan plan.json        # measure it again
+git-complement-audit . --verify-prune --plan plan.json --census census.json
+```
+
+The plan is a finite map `ref -> oid`, signed by content (`body_sha256`). It withholds the
+trunk — the base ref and the ref `HEAD` points at — and every ref that is younger than
+`--older-than` days, unmerged (unless `--include-unmerged` is given), or matched by `--keep`.
+The plan's date is the committer date of its base commit, never the wall clock, so one
+repository and one base produce the same bytes on any machine, any day. It deletes nothing:
+the operator deletes, the receipt records.
+
+Each row of the verification lands in exactly one class:
+
+| verdict | meaning |
+|---|---|
+| `DELETED` | planned ref gone, its object still in the database — the plan was carried out |
+| `NOT_DELETED` | the name still holds the planned object — the plan did not run |
+| `MOVED` | the name now holds a different object — deleting it would have hit the wrong commit |
+| `COLLATERAL` | a ref the plan kept is gone — deleted without a warrant |
+| `APPEARED` | a ref created after the plan — neither a success nor a warrant |
+| `OBJECT_MISSING` | the planned ref is gone and so is its object — someone ran `git gc --prune` |
+
+`DELETED` and `APPEARED` pass; the other four fail the run. With `--census`, the verification
+reads no repository at all: it is a set operation over the two files, so a third party can
+check a deletion they did not perform, offline, without write access. One changed byte is not a
+different verdict — both documents carry their own hash, and a body that does not match it is
+`RC 2`, naming the hash it should have had.
+
+For a repository where agents leave a ref per turn, scope the plan to their namespace and keep
+their tips out of it:
+
+```bash
+git-complement-audit . --prune-plan plan.json --ref-prefix 'refs/agents/' --older-than 14
+```
+
 ## In CI
 
 ```yaml
@@ -443,11 +491,26 @@ declared scope, the counts per class, and the SHA-256 of every blob that was out
 `fetch-depth: 0` matters: a shallow clone has no complement, so the audit would pass by
 measuring nothing.
 
+Or use the composite action, which installs the tool from the ref you pinned and picks the
+verb for you:
+
+```yaml
+- uses: actions/checkout@v4
+  with: { fetch-depth: 0 }
+- uses: alexisromtz-lab/git-complement-audit@v1.7.0
+  with:
+    command: audit          # or prune-plan / prune-census / verify-prune
+    unreachable: "true"
+```
+
+The action publishes the tool's exit code as `exit-code`, so a plan that was not honored
+fails the job the same way a finding does — `0` clean, `1` a finding, `2` unmeasured.
+
 As a `pre-commit` hook, add to `.pre-commit-config.yaml`:
 
 ```yaml
 - repo: https://github.com/alexisromtz-lab/git-complement-audit
-  rev: v1.6.0
+  rev: v1.7.0
   hooks:
     - id: git-complement-audit
 ```
@@ -456,13 +519,13 @@ As a `pre-commit` hook, add to `.pre-commit-config.yaml`:
 
 `CITATION.cff` and `.zenodo.json` travel in the repository and inside the built
 distribution, and both name the version they describe. Cite the version you ran, not the
-idea: a report produced by 1.6.0 and a report produced by an older tag are different
+idea: a report produced by 1.7.0 and a report produced by an older tag are different
 instruments with the same name.
 
 The 1.5.0 deposit is archived at Zenodo as `10.5281/zenodo.24575076`, and both citation
 surfaces name it; `tests/test_audit.py` fails if they disagree with the declared version. A DOI
-is minted by a deposit and cannot be minted from here, so no identifier exists yet for 1.6.0 —
-until it does, the citable object for this release is the tag, `v1.6.0`, and `CITATION.cff` says
+is minted by a deposit and cannot be minted from here, so no identifier exists yet for 1.7.0 —
+until it does, the citable object for this release is the tag, `v1.7.0`, and `CITATION.cff` says
 so rather than reusing an identifier that names different bytes.
 
 ## Verify the instrument
@@ -477,7 +540,7 @@ still exists in `HEAD`, one dangling secret — audits it every way the flags al
 exemption and withdraws it, rescues it, and checks the result:
 
 ```
-SELF-TEST passed: 96 checks on a synthetic repository
+SELF-TEST passed: 111 checks on a synthetic repository
 fixture classes: MOVED=1 · ORPHAN_CODE=3 · ORPHAN_SECRET_RISK=2 · ORPHAN_DOC=1 · RESIDUE=1 · HISTORY_SECRET_RISK=0 · EXEMPT_SECRET=0
 fixture closure: odb-blobs=12 = head=3 + complement=9 + uncovered=0
 fixture partition: SUELTO=1 · ARBOL_SIN_COMMIT=1 · ARBOL_CON_COMMIT=1 · total=3 · solo-reflog=0 · sin-clasificar=0

@@ -372,6 +372,157 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(len((out / "SHA256SUMS").read_text().splitlines()), 2)
 
 
+OLD_DATE = "2025-09-20T00:00:00 +0000"
+RECENT_DATE = "2025-12-15T00:00:00 +0000"
+
+
+def prune_repo(box: pathlib.Path) -> dict:
+    """A repository holding the three ref classes a plan has to tell apart."""
+    repo = box / "prune"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.email", "tests@example.invalid")
+    git(repo, "config", "user.name", "tests")
+    index = repo / ".git" / "test.index"
+    head = commit(repo, index, {"app.py": "print('hello')\n"}, "base", date=OLD_DATE)
+    old = commit(repo, index, {"old.txt": "old\n"}, "old merged work", parent=head, date=OLD_DATE)
+    recent = commit(repo, index, {"recent.txt": "recent\n"}, "recent merged work",
+                    parent=old, date=RECENT_DATE)
+    tip = commit(repo, index, {"main.txt": "main\n"}, "main moves", parent=recent, date=DATE)
+    side = commit(repo, index, {"side.txt": "side\n"}, "unmerged work", parent=old, date=OLD_DATE)
+    git(repo, "update-ref", "refs/heads/main", tip)
+    git(repo, "update-ref", "refs/heads/old-merged", old)
+    git(repo, "update-ref", "refs/heads/recent-merged", recent)
+    git(repo, "update-ref", "refs/heads/unmerged", side)
+    return {"repo": repo, "old": old, "recent": recent, "tip": tip, "side": side}
+
+
+
+class PruneReceipt(unittest.TestCase):
+    """A deletion is authorized by object id, and proven afterwards from two documents."""
+
+    def setUp(self) -> None:
+        self.box = pathlib.Path(tempfile.mkdtemp(prefix="gca-prune-"))
+        self.fixture = prune_repo(self.box)
+        self.repo = self.fixture["repo"]
+        self.plan = self.box / "plan.json"
+        self.census = self.box / "census.json"
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.box, ignore_errors=True)
+
+    def _plan(self) -> dict:
+        done = audit(str(self.repo), "--prune-plan", str(self.plan), "--json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def _census(self) -> dict:
+        done = audit(str(self.repo), "--prune-census", str(self.census), "--plan", str(self.plan), "--json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def _verify(self, *extra: str, repo: pathlib.Path | None = None) -> subprocess.CompletedProcess:
+        return audit(str(repo or self.repo), "--verify-prune", "--plan", str(self.plan), *extra)
+
+    def test_the_plan_names_the_old_merged_ref_and_never_the_trunk(self) -> None:
+        document = self._plan()
+        self.assertEqual([row["ref"] for row in document["plan"]], ["refs/heads/old-merged"])
+        reasons = {row["ref"]: row["reason"] for row in document["kept"]}
+        self.assertEqual(reasons["refs/heads/main"], "TRUNK")
+        self.assertEqual(reasons["refs/heads/recent-merged"], "RECENT")
+        self.assertEqual(reasons["refs/heads/unmerged"], "UNMERGED")
+
+    def test_a_plan_is_byte_identical_on_a_second_run(self) -> None:
+        first = self._plan()
+        once = self.plan.read_bytes()
+        second = self._plan()
+        self.assertEqual(once, self.plan.read_bytes())
+        self.assertEqual(first["body_sha256"], second["body_sha256"])
+
+    def test_a_plan_that_has_not_run_exits_one(self) -> None:
+        self._plan()
+        done = self._verify("--json")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertEqual(json.loads(done.stdout)["counts"]["NOT_DELETED"], 1)
+
+    def test_a_planned_ref_gone_by_object_id_verifies_from_the_repository(self) -> None:
+        self._plan()
+        git(self.repo, "update-ref", "-d", "refs/heads/old-merged")
+        done = self._verify("--json")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        report = json.loads(done.stdout)
+        self.assertTrue(report["ok"])
+        self.assertEqual([row["verdict"] for row in report["rows"]], ["DELETED"])
+
+    def test_two_documents_verify_without_reaching_the_repository(self) -> None:
+        self._plan()
+        git(self.repo, "update-ref", "-d", "refs/heads/old-merged")
+        census = self._census()
+        self.assertEqual(census["plan_sha256"], json.loads(self.plan.read_text())["body_sha256"])
+        done = self._verify("--census", str(self.census), "--json", repo=self.box / "no-such-repo")
+        self.assertEqual(done.returncode, 0, done.stdout)
+
+    def test_one_changed_byte_in_a_signed_document_is_a_contract_error(self) -> None:
+        document = self._plan()
+        document["as_of"] += 1
+        self.plan.write_text(json.dumps(document), encoding="utf-8")
+        done = self._verify()
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("TAMPERED", done.stderr)
+
+    def test_a_census_of_another_plan_is_refused(self) -> None:
+        self._plan()
+        git(self.repo, "update-ref", "-d", "refs/heads/old-merged")
+        self._census()
+        other = audit(str(self.repo), "--prune-plan", str(self.plan), "--older-than", "0",
+                      "--include-unmerged", "--quiet")
+        self.assertEqual(other.returncode, 0, other.stderr)
+        done = self._verify("--census", str(self.census))
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("two subjects", done.stderr)
+
+    def test_a_planned_name_that_now_holds_another_object_is_moved(self) -> None:
+        done = audit(str(self.repo), "--prune-plan", str(self.plan), "--older-than", "0",
+                     "--include-unmerged", "--quiet")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        git(self.repo, "update-ref", "refs/heads/unmerged", self.fixture["recent"])
+        report = json.loads(self._verify("--json").stdout)
+        self.assertEqual([row["ref"] for row in report["rows"] if row["verdict"] == "MOVED"],
+                         ["refs/heads/unmerged"])
+        self.assertEqual(self._verify().returncode, 1)
+
+    def test_a_deletion_the_plan_did_not_authorize_is_collateral(self) -> None:
+        self._plan()
+        git(self.repo, "update-ref", "-d", "refs/heads/recent-merged")
+        self._census()
+        report = json.loads(self._verify("--census", str(self.census), "--json").stdout)
+        self.assertEqual([row["ref"] for row in report["rows"] if row["verdict"] == "COLLATERAL"],
+                         ["refs/heads/recent-merged"])
+
+    def test_a_planned_object_destroyed_by_git_prune_is_object_missing(self) -> None:
+        done = audit(str(self.repo), "--prune-plan", str(self.plan), "--older-than", "0",
+                     "--include-unmerged", "--quiet")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        git(self.repo, "update-ref", "-d", "refs/heads/unmerged")
+        git(self.repo, "reflog", "expire", "--expire-unreachable=now", "--all")
+        git(self.repo, "prune", "--expire=now")
+        report = json.loads(self._verify("--json").stdout)
+        self.assertEqual([row["ref"] for row in report["rows"] if row["verdict"] == "OBJECT_MISSING"],
+                         ["refs/heads/unmerged"])
+
+    def test_the_prune_verbs_use_the_three_declared_exit_codes_only(self) -> None:
+        self.assertEqual(audit(str(self.repo), "--verify-prune").returncode, 2)
+        self.assertEqual(audit(str(self.repo), "--prune-census", str(self.census)).returncode, 2)
+        self.assertEqual(audit(str(self.repo), "--prune-plan", str(self.plan), "--plan",
+                               str(self.plan)).returncode, 2)
+        self.assertEqual(audit(str(self.repo), "--prune-plan", str(self.plan), "--older-than",
+                               "-1").returncode, 2)
+        self._plan()
+        self.assertEqual(self._verify().returncode, 1)
+        git(self.repo, "update-ref", "-d", "refs/heads/old-merged")
+        self.assertEqual(self._verify().returncode, 0)
+
+
 class CitableIdentity(unittest.TestCase):
     """The citation surface is a claim about one version; this reader keeps it true.
 

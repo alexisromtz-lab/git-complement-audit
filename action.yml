@@ -1,0 +1,151 @@
+name: git-complement-audit
+description: Audit what Git keeps outside HEAD, and certify a prune by object id
+author: alexisromtz-lab
+branding:
+  icon: search
+  color: purple
+
+inputs:
+  command:
+    description: "audit | prune-plan | prune-census | verify-prune"
+    required: false
+    default: audit
+  repo:
+    description: Repository to read. The action never writes inside it.
+    required: false
+    default: .
+  plan:
+    description: Prune plan to write (prune-plan) or to verify (verify-prune, prune-census).
+    required: false
+    default: ""
+  census:
+    description: Census of a plan, for verify-prune. With it the verification reads no repository.
+    required: false
+    default: ""
+  output:
+    description: Where prune-census writes the census. Defaults to the value of `census`.
+    required: false
+    default: ""
+  receipt:
+    description: Write the audit report to this path as well as stdout.
+    required: false
+    default: ""
+  base:
+    description: Ref a prune plan measures reachability against.
+    required: false
+    default: HEAD
+  older-than:
+    description: Days a ref must not have moved to be planned.
+    required: false
+    default: "30"
+  keep:
+    description: Glob of refs the plan never touches. Repeat with commas.
+    required: false
+    default: ""
+  ref-prefix:
+    description: Ref namespaces in scope. Repeat with commas. Defaults to refs/heads/.
+    required: false
+    default: ""
+  include-unmerged:
+    description: Allow planning a tip the base does not contain. Off withholds them.
+    required: false
+    default: "false"
+  unreachable:
+    description: Also walk unreachable objects (the audit verb).
+    required: false
+    default: "false"
+  scan-history:
+    description: Also scan reachable diffs for secrets (the audit verb).
+    required: false
+    default: "false"
+  exclude-ref:
+    description: Ref to leave out of the audit. Repeat with commas.
+    required: false
+    default: ""
+
+outputs:
+  exit-code:
+    description: 0 clean, 1 a finding, 2 the tool could not measure. A plan not honored is 1.
+    value: ${{ steps.run.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    # Installed from the pinned action path, not from an index: the bytes that run are the
+    # bytes the caller pinned, and the tool keeps its zero-dependency contract.
+    - name: Install
+      shell: bash
+      run: python -m pip install --disable-pip-version-check --quiet "${{ github.action_path }}"
+
+    - name: Run
+      id: run
+      shell: bash
+      env:
+        IN_COMMAND: ${{ inputs.command }}
+        IN_REPO: ${{ inputs.repo }}
+        IN_PLAN: ${{ inputs.plan }}
+        IN_CENSUS: ${{ inputs.census }}
+        IN_OUTPUT: ${{ inputs.output }}
+        IN_RECEIPT: ${{ inputs.receipt }}
+        IN_BASE: ${{ inputs.base }}
+        IN_OLDER_THAN: ${{ inputs.older-than }}
+        IN_KEEP: ${{ inputs.keep }}
+        IN_REF_PREFIX: ${{ inputs.ref-prefix }}
+        IN_INCLUDE_UNMERGED: ${{ inputs.include-unmerged }}
+        IN_UNREACHABLE: ${{ inputs.unreachable }}
+        IN_SCAN_HISTORY: ${{ inputs.scan-history }}
+        IN_EXCLUDE_REF: ${{ inputs.exclude-ref }}
+      run: |
+        set -uo pipefail
+        args=("$IN_REPO")
+        case "$IN_COMMAND" in
+          audit)
+            [ "$IN_UNREACHABLE" = "true" ] && args+=(--unreachable)
+            [ "$IN_SCAN_HISTORY" = "true" ] && args+=(--scan-history)
+            ;;
+          prune-plan)
+            args+=(--prune-plan "${IN_PLAN:-prune-plan.json}" --base "$IN_BASE" --older-than "$IN_OLDER_THAN")
+            [ "$IN_INCLUDE_UNMERGED" = "true" ] && args+=(--include-unmerged)
+            ;;
+          prune-census)
+            args+=(--prune-census "${IN_OUTPUT:-${IN_CENSUS:-prune-census.json}}" --plan "${IN_PLAN:?prune-census needs a plan}")
+            [ "$IN_INCLUDE_UNMERGED" = "true" ] && args+=(--include-unmerged)
+            ;;
+          verify-prune)
+            args+=(--verify-prune --plan "${IN_PLAN:?verify-prune needs a plan}")
+            [ -n "$IN_CENSUS" ] && args+=(--census "$IN_CENSUS")
+            ;;
+          *)
+            echo "git-complement-audit: unknown command '$IN_COMMAND' (audit | prune-plan | prune-census | verify-prune)" >&2
+            echo "exit-code=2" >> "$GITHUB_OUTPUT"
+            exit 2
+            ;;
+        esac
+        [ "$IN_RECEIPT" != "" ] && args+=(--receipt "$IN_RECEIPT")
+
+        # Repetable flags are split on commas in one place, so a caller never has to know
+        # whether the shell or the tool is splitting.
+        split_and_append() {
+          local flag="$1" value="$2"
+          [ -z "$value" ] && return 0
+          local IFS=','
+          for item in $value; do
+            [ -n "$item" ] && args+=("$flag" "$item")
+          done
+        }
+        case "$IN_COMMAND" in
+          prune-plan|prune-census)
+            split_and_append --keep "$IN_KEEP"
+            split_and_append --ref-prefix "$IN_REF_PREFIX"
+            ;;
+          audit)
+            split_and_append --exclude-ref "$IN_EXCLUDE_REF"
+            ;;
+        esac
+
+        set +e
+        git-complement-audit "${args[@]}"
+        rc=$?
+        set -e
+        echo "exit-code=$rc" >> "$GITHUB_OUTPUT"
+        exit $rc

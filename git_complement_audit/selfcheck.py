@@ -86,6 +86,20 @@ def _init(repo: pathlib.Path) -> str:
     engine.git(repo, "symbolic-ref", "HEAD", "refs/heads/main")
     return commit
 
+def _prune_fixture(path: pathlib.Path) -> dict:
+    """A repository with the three prune classes: merged-and-old, merged-and-recent, unmerged."""
+    head = _init(path)
+    old = _commit(path, {"old.txt": "old work\n"}, "old merged work", parent=head, date=SIDE_DATE)
+    recent = _commit(path, {"recent.txt": "recent work\n"}, "recent merged work", parent=old,
+                     date="2025-12-15T00:00:00 +0000")
+    tip = _commit(path, {"main.txt": "main\n"}, "main moves", parent=recent, date=FIXTURE_DATE)
+    side = _commit(path, {"side.txt": "side work\n"}, "unmerged work", parent=old, date=SIDE_DATE)
+    engine.git(path, "update-ref", "refs/heads/main", tip)
+    engine.git(path, "update-ref", "refs/heads/old-merged", old)
+    engine.git(path, "update-ref", "refs/heads/recent-merged", recent)
+    engine.git(path, "update-ref", "refs/heads/unmerged", side)
+    return {"repo": path, "old": old, "recent": recent, "tip": tip, "side": side}
+
 
 def run() -> int:
     from . import cli
@@ -448,6 +462,98 @@ def run() -> int:
         else:
             check("missing path raises the contract error", False)
 
+        from . import prune
+
+        fixture = _prune_fixture(base / "prune")
+        prepo = fixture["repo"]
+        document = prune.plan(prepo)
+        check("prune plan names the merged ref past the threshold, and only that one",
+              [row["ref"] for row in document["plan"]] == ["refs/heads/old-merged"])
+        check("prune plan keeps the trunk, the recent and the unmerged ref, each by reason",
+              {row["ref"]: row["reason"] for row in document["kept"]}
+              == {"refs/heads/main": prune.TRUNK, "refs/heads/recent-merged": prune.RECENT,
+                  "refs/heads/unmerged": prune.HELD})
+        check("prune plan dates itself by the base commit, never by the wall clock",
+              prune.plan(prepo)["body_sha256"] == document["body_sha256"])
+        check("prune plan declares the scope it read",
+              document["scope"]["ref_prefixes"] == ["refs/heads/"] and document["counts"]["scoped"] == 4)
+
+        plan_path, census_path = base / "prune-plan.json", base / "prune-census.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_plan = cli.main([str(prepo), "--prune-plan", str(plan_path)])
+        check("prune plan writes the document it names and returns RC 0",
+              rc_plan == cli.RC_CLEAN and json.loads(plan_path.read_text(encoding="utf-8"))["kind"] == "prune-plan")
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_open = cli.main([str(prepo), "--verify-prune", "--plan", str(plan_path)])
+        check("a plan that has not run is a finding, not a pass", rc_open == cli.RC_FINDINGS)
+
+        engine.git(prepo, "update-ref", "-d", "refs/heads/old-merged")
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_census = cli.main([str(prepo), "--prune-census", str(census_path), "--plan", str(plan_path)])
+        check("a census binds to the plan it certifies",
+              rc_census == cli.RC_CLEAN
+              and json.loads(census_path.read_text(encoding="utf-8"))["plan_sha256"] == document["body_sha256"])
+        done_report = prune.verify(prune.load(plan_path, prune.PLAN_KIND),
+                                   prune.load(census_path, prune.CENSUS_KIND))
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_done = cli.main([str(base / "no-such-repo"), "--verify-prune", "--plan", str(plan_path),
+                                "--census", str(census_path)])
+        check("a planned ref gone by object id is DELETED, from two documents and no repository",
+              rc_done == cli.RC_CLEAN)
+
+        tampered = json.loads(plan_path.read_text(encoding="utf-8"))
+        tampered["as_of"] += 1
+        tampered_path = base / "prune-plan-tampered.json"
+        tampered_path.write_text(json.dumps(tampered), encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc_tampered = cli.main([str(prepo), "--verify-prune", "--plan", str(tampered_path)])
+        check("one changed byte in a signed document is a contract error, not a verdict",
+              rc_tampered == cli.RC_CONTRACT)
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc_usage = cli.main([str(prepo), "--verify-prune"])
+        check("prune verification without a plan is a contract error", rc_usage == cli.RC_CONTRACT)
+        check("the prune verbs never invent a fourth exit code",
+              {rc_plan, rc_open, rc_census, rc_done, rc_tampered, rc_usage}
+              == {cli.RC_CLEAN, cli.RC_FINDINGS, cli.RC_CONTRACT})
+
+        # Two fixtures built by the same code hold the same objects, so the foreign plan has to
+        # differ in what it says, not in where it was measured.
+        foreign = _prune_fixture(base / "prune-foreign")
+        foreign_path = base / "prune-foreign-plan.json"
+        foreign_plan = prune.plan(foreign["repo"], older_than_days=0, include_unmerged=True)
+        foreign_path.write_text(json.dumps(foreign_plan), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc_foreign = cli.main([str(foreign["repo"]), "--quiet", "--verify-prune",
+                                   "--plan", str(foreign_path), "--census", str(census_path)])
+        check("a census of another plan is two subjects, and fails the contract",
+              rc_foreign == cli.RC_CONTRACT and foreign_plan["body_sha256"] != document["body_sha256"])
+
+        moved = _prune_fixture(base / "prune-moved")
+        moved_plan = prune.plan(moved["repo"], older_than_days=0, include_unmerged=True)
+        engine.git(moved["repo"], "update-ref", "refs/heads/unmerged", moved["recent"])
+        moved_report = prune.verify(moved_plan, prune.census(moved["repo"], moved_plan))
+        check("a planned name that now holds another object is MOVED",
+              [row["ref"] for row in moved_report["rows"] if row["verdict"] == prune.MOVED]
+              == ["refs/heads/unmerged"])
+
+        coll = _prune_fixture(base / "prune-collateral")
+        coll_plan = prune.plan(coll["repo"])
+        engine.git(coll["repo"], "update-ref", "-d", "refs/heads/recent-merged")
+        coll_report = prune.verify(coll_plan, prune.census(coll["repo"], coll_plan))
+        check("a ref the plan kept but the caller deleted is COLLATERAL",
+              [row["ref"] for row in coll_report["rows"] if row["verdict"] == prune.COLLATERAL]
+              == ["refs/heads/recent-merged"])
+
+        gone = _prune_fixture(base / "prune-object-missing")
+        gone_plan = prune.plan(gone["repo"], older_than_days=0, include_unmerged=True)
+        engine.git(gone["repo"], "update-ref", "-d", "refs/heads/unmerged")
+        engine.git(gone["repo"], "reflog", "expire", "--expire-unreachable=now", "--all")
+        engine.git(gone["repo"], "prune", "--expire=now")
+        gone_report = prune.verify(gone_plan, prune.census(gone["repo"], gone_plan))
+        check("a planned object destroyed by git prune is OBJECT_MISSING",
+              [row["ref"] for row in gone_report["rows"] if row["verdict"] == prune.OBJECT_MISSING]
+              == ["refs/heads/unmerged"])
+
     if failures:
         print("SELF-TEST FAILED: %d of %d checks" % (len(failures), len(checks)))
         for label in failures:
@@ -510,5 +616,18 @@ def run() -> int:
     print(
         "fixture verdict: RC 1 · rescue %d files re-hashed · receipt byte-identical · "
         "clean RC 0 · invalid RC 2" % len(rows)
+    )
+    print(
+        "fixture prune: planned=%d kept=%d · %s"
+        % (
+            len(document["plan"]),
+            len(document["kept"]),
+            " · ".join(
+                "%s=%d" % (verdict, sum(report["counts"][verdict]
+                                        for report in (done_report, moved_report, coll_report, gone_report)))
+                for verdict in (prune.DELETED, prune.NOT_DELETED, prune.MOVED, prune.COLLATERAL,
+                                prune.OBJECT_MISSING)
+            ),
+        )
     )
     return 0
