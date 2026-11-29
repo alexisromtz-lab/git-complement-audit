@@ -5,9 +5,10 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import pathlib
 import sys
 
-from . import __version__, engine
+from . import __version__, engine, prune
 from .engine import ContractError
 from .selfcheck import run as run_self_test
 
@@ -51,8 +52,8 @@ def _parser() -> argparse.ArgumentParser:
             "destroys it."
         ),
         epilog=(
-            "exit codes: 0 no orphaned code, secrets or history credentials · 1 orphaned code, "
-            "secret risk or history credential found · 2 invalid repository or arguments"
+            "exit codes: 0 no finding · 1 orphaned code, secret risk, history credential, "
+            "or a prune plan not honored · 2 invalid repository or arguments"
         ),
     )
     parser.add_argument("repo", nargs="?", default=".", help="repository to audit (default: .)")
@@ -122,16 +123,143 @@ def _parser() -> argparse.ArgumentParser:
             "default: the committer date of HEAD, so two runs over one tree agree"
         ),
     )
+    prune_group = parser.add_argument_group(
+        "prune receipts",
+        "Plan a ref deletion by object id and prove afterwards that only the planned refs "
+        "disappeared. Reads only; --prune-plan and --prune-census write the document you name.",
+    )
+    prune_group.add_argument(
+        "--prune-plan",
+        metavar="PATH",
+        dest="prune_plan",
+        help="write a signed plan of the refs a caller may delete, keyed by object id, and exit",
+    )
+    prune_group.add_argument(
+        "--prune-census",
+        metavar="PATH",
+        dest="prune_census",
+        help="write the post-prune census that certifies --plan, and exit",
+    )
+    prune_group.add_argument(
+        "--plan",
+        metavar="PATH",
+        help="the plan document to certify (--prune-census) or to verify (--verify-prune)",
+    )
+    prune_group.add_argument(
+        "--verify-prune",
+        action="store_true",
+        help=(
+            "verify a plan: every planned ref gone by object id, nothing else gone, and no "
+            "planned object destroyed"
+        ),
+    )
+    prune_group.add_argument(
+        "--census",
+        metavar="PATH",
+        help="verify against this census document instead of measuring the repository",
+    )
+    prune_group.add_argument(
+        "--base", metavar="REF", help="base for the MERGED class and the plan's date (default: HEAD)"
+    )
+    prune_group.add_argument(
+        "--older-than",
+        metavar="DAYS",
+        type=int,
+        default=prune.DEFAULT_OLDER_THAN_DAYS,
+        help="plan only refs at least DAYS old (default: %d)" % prune.DEFAULT_OLDER_THAN_DAYS,
+    )
+    prune_group.add_argument(
+        "--keep",
+        metavar="GLOB",
+        action="append",
+        default=[],
+        help="never plan a ref matching GLOB, e.g. 'refs/heads/release-*' -- repeatable",
+    )
+    prune_group.add_argument(
+        "--ref-prefix",
+        metavar="PREFIX",
+        dest="ref_prefixes",
+        action="append",
+        default=[],
+        help="scope of the plan, e.g. 'refs/agents/' -- repeatable (default: refs/heads/)",
+    )
+    prune_group.add_argument(
+        "--include-unmerged",
+        dest="include_unmerged",
+        action="store_true",
+        help=(
+            "also plan refs whose tip is not reachable from the base, which hold history "
+            "nothing else does"
+        ),
+    )
     parser.add_argument("--quiet", action="store_true", help="print nothing unless the contract breaks")
     parser.add_argument("--version", action="version", version="git-complement-audit " + __version__)
     parser.add_argument("--self-test", action="store_true", help="run the synthetic fixture audit and exit")
     return parser
 
 
+def _write(path, document: dict) -> None:
+    payload = json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    destination = pathlib.Path(path).expanduser()
+    if destination.parent != pathlib.Path(""):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(payload, encoding="utf-8")
+
+
+def _emit(args, document: dict, render) -> None:
+    if args.json:
+        print(json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False))
+    elif not args.quiet:
+        print(render(document))
+
+
+def _prune_mode(args) -> int:
+    verbs = [bool(args.prune_plan), bool(args.prune_census), bool(args.verify_prune)]
+    try:
+        if sum(verbs) != 1:
+            raise ContractError("one verb at a time: --prune-plan, --prune-census or --verify-prune")
+        if args.prune_plan:
+            if args.plan or args.census:
+                raise ContractError("--prune-plan writes a plan; it reads neither --plan nor --census")
+            document = prune.plan(
+                args.repo,
+                base=args.base,
+                older_than_days=args.older_than,
+                keep=tuple(args.keep),
+                prefixes=tuple(args.ref_prefixes),
+                include_unmerged=args.include_unmerged,
+            )
+            _write(args.prune_plan, document)
+            _emit(args, document, prune.render_plan)
+            return RC_CLEAN
+        if not args.plan:
+            raise ContractError("--prune-census and --verify-prune need --plan")
+        plan_document = prune.load(args.plan, prune.PLAN_KIND)
+        if args.prune_census:
+            if args.census:
+                raise ContractError("--prune-census writes a census; it does not read one")
+            document = prune.census(args.repo, plan_document)
+            _write(args.prune_census, document)
+            _emit(args, document, prune.render_census)
+            return RC_CLEAN
+        if args.census:
+            census_document = prune.load(args.census, prune.CENSUS_KIND)
+        else:
+            census_document = prune.census(args.repo, plan_document)
+        report = prune.verify(plan_document, census_document)
+    except ContractError as error:
+        print("CONTRACT %s" % error, file=sys.stderr)
+        return RC_CONTRACT
+    _emit(args, report, prune.render_verification)
+    return RC_CLEAN if report["ok"] else RC_FINDINGS
+
+
 def main(argv=None) -> int:
     args = _parser().parse_args(argv)
     if args.self_test:
         return run_self_test()
+    if args.prune_plan or args.prune_census or args.verify_prune:
+        return _prune_mode(args)
     try:
         report = engine.audit(
             args.repo,

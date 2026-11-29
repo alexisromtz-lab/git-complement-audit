@@ -446,6 +446,11 @@ def _ref_rows(repo) -> list[tuple[str, str, str, str, str, str]]:
     return rows
 
 
+def ref_census(repo) -> list[tuple[str, str, str, str, str, str]]:
+    """Every ref as one census row; the prune planner reads the same walk as the audit."""
+    return _ref_rows(repo)
+
+
 def _classify_refs(rows, exclude=()) -> tuple[list[str], list[str], int]:
     """Tips under audit, tips left out on purpose, and how many refs matched a pattern.
 

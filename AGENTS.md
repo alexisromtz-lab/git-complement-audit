@@ -14,7 +14,8 @@ network client, no plugin system.
 1. **Zero third-party dependencies.** Standard library only. `pyproject.toml` has
    `dependencies = []` and it stays that way.
 2. **The audit reads.** `audit()` writes no file and mutates no ref. The only writes in the
-   program are `--rescue-dir` and `--receipt`, both opt-in by the caller.
+   program are `--rescue-dir` and `--receipt`, and for the prune receipts `--prune-plan`
+   and `--prune-census` — all four opt-in by the caller, and none of them a ref change.
 3. **No network.** No sockets, no telemetry, no update check, no download.
 4. **Never touch the audited repository.** No `git gc`, no `git worktree prune`, no `update-ref`,
    no `checkout` against the subject. The tool reports; the operator deletes.
@@ -44,12 +45,32 @@ network client, no plugin system.
 ## Verification, before any commit
 
 ```bash
-python -m git_complement_audit --self-test          # 89 in-process checks, RC 0
+python -m git_complement_audit --self-test          # 111 in-process checks, RC 0
 python -m unittest discover -s tests                # CLI contract, RC 0
 ```
 
 Both must pass. A change to the engine that does not change the fixture numbers is suspect:
 state why in the commit message.
+
+
+## The prune receipts
+
+`prune.py` plans a deletion by object id and proves afterwards that only the plan happened. It
+is the same contract as the audit, with a signed document instead of a report:
+
+- **The plan is advisory.** No function here deletes a ref; it prints what a caller may delete.
+- **The trunk is never planned.** The base ref and the ref `HEAD` points at are kept as
+  `TRUNK`, whatever the flags say.
+- **The date is the base commit's committer date**, never the wall clock, so a plan is
+  reproducible byte for byte from the same repository and the same base.
+- **A document that does not hash to its own `body_sha256` is `RC 2`**, not a verdict. A
+  census that certifies another plan is `RC 2` too: two documents, two subjects.
+- **A probe that did not run is not a pass.** A planned id missing from `census.objects` is a
+  contract error, never an implicit `DELETED`.
+- **`OBJECT_MISSING` is a finding, not a fourth exit code**: `git gc --prune` destroys the very
+  object the receipt names, and the receipt must be able to say so.
+- **Verification with `--census` reads no repository.** It is a set operation over two files, so
+  a third party can check a deletion they did not perform, offline and without write access.
 
 ## Changing the classifier
 
