@@ -72,4 +72,12 @@ jobs:
           echo "rebuilt    ${rebuilt}"
           echo "toolchain  python 3.12 / setuptools ${SETUPTOOLS} / wheel ${WHEEL}"
           echo "epoch      $(git -C "${GITHUB_WORKSPACE}" log -1 --format=%ct "${TAG}")"
+          # Two empty globs are equal: the comparison must not be satisfiable by the
+          # absence of both wheels, so each side has to be a real digest first.
+          for h in "${published}" "${rebuilt}"; do
+            case "${h}" in
+              *[!0-9a-f]*|"") echo "no es un sha256: '${h}'" >&2; exit 1 ;;
+            esac
+            test "${#h}" -eq 64 || { echo "longitud ${#h}, se esperaba 64: '${h}'" >&2; exit 1; }
+          done
           test "${published}" = "${rebuilt}"
