@@ -28,6 +28,20 @@ pip install git+https://github.com/alexisromtz-lab/git-complement-audit
 Not on PyPI yet. The package builds from source with `setuptools` and no runtime
 dependencies, so `pip install .` inside a clone works too.
 
+The release carries the wheel, the sdist and `SHA256SUMS.txt`, so a download can be checked
+without running our code:
+
+```console
+gh release download v1.7.0 --repo alexisromtz-lab/git-complement-audit && shasum -a 256 -c SHA256SUMS.txt
+```
+
+`verify-release.yml` is the reader that keeps that manifest honest: it downloads the assets
+from the public URL, checks them against the manifest, rebuilds the wheel from the tag's own
+tree and fails when the two sha256 differ. The wheel is reproducible under a declared
+toolchain — python 3.12, `setuptools` 84.2.1, `wheel` 0.48.0, `SOURCE_DATE_EPOCH` = the tag's
+commit date; py3.14 builds the same bytes too. The sdist is not reproducible (gzip and tar
+member times) and is pinned by its hash alone.
+
 ## Sample output
 
 Run on the synthetic repository that `--self-test` builds (see [Verify the instrument](#verify-the-instrument)):
