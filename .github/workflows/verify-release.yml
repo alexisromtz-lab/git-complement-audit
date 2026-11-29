@@ -1,0 +1,83 @@
+# The release manifest is a second source of the same bytes, and a second source is worth
+# only what a reader can refuse. `SHA256SUMS.txt` sat on the v1.7.0 release with nothing
+# comparing it: a swapped wheel would leave every surface agreeing with itself. This job
+# gives the manifest two readers, and neither of them trusts the checkout.
+name: verify-release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 5 * * 1"   # the published bytes age too, not only the code
+
+permissions:
+  contents: read
+
+jobs:
+  verify-release-attestation:
+    runs-on: ubuntu-latest
+    env:
+      # One subject: the tag under attestation. A new release means bumping this line --
+      # a job that silently followed `latest` would re-attest a different artifact without
+      # anyone choosing to.
+      TAG: v1.7.0
+      # Declared toolchain. Measured: with these pins the tag rebuilds byte for byte
+      # (sha256 fc30b0fa…, 48608 B, wheel only -- the sdist is not reproducible and is
+      # pinned by its hash alone). Pinning keeps a future setuptools from turning this job
+      # red for a reason that has nothing to do with the code; moving the pin is a decision
+      # that gets measured, not a side effect of a resolver.
+      SETUPTOOLS: "84.2.1"
+      WHEEL: "0.48.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0      # the tag's tree, not just the commit that triggered the run
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download the assets from the public URL a client would use
+        run: |
+          base="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          mkdir -p "${RUNNER_TEMP}/release"
+          curl -fsSL -o "${RUNNER_TEMP}/release/SHA256SUMS.txt" "${base}/SHA256SUMS.txt"
+          awk '{print $2}' "${RUNNER_TEMP}/release/SHA256SUMS.txt" \
+            | while read -r asset; do
+                curl -fsSL -o "${RUNNER_TEMP}/release/${asset}" "${base}/${asset}"
+              done
+          ls -l "${RUNNER_TEMP}/release"
+
+      - name: Check every downloaded byte against the manifest
+        run: |
+          cd "${RUNNER_TEMP}/release"
+          if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS.txt
+          else shasum -a 256 -c SHA256SUMS.txt; fi
+
+      - name: Rebuild the wheel from the tag's own tree
+        run: |
+          python -m pip install --quiet "setuptools==${SETUPTOOLS}" "wheel==${WHEEL}" build
+          git worktree add --detach "${RUNNER_TEMP}/tag-tree" "${TAG}"
+          cd "${RUNNER_TEMP}/tag-tree"
+          export SOURCE_DATE_EPOCH="$(git -C "${GITHUB_WORKSPACE}" log -1 --format=%ct "${TAG}")"
+          python -m build --wheel --no-isolation --outdir "${RUNNER_TEMP}/rebuilt" .
+
+      - name: Attest that the rebuilt wheel equals the published one, byte for byte
+        run: |
+          sha() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+          published="$(cd "${RUNNER_TEMP}/release" && sha *.whl | cut -d' ' -f1)"
+          rebuilt="$(cd "${RUNNER_TEMP}/rebuilt" && sha *.whl | cut -d' ' -f1)"
+          echo "published  ${published}"
+          echo "rebuilt    ${rebuilt}"
+          echo "toolchain  python 3.12 / setuptools ${SETUPTOOLS} / wheel ${WHEEL}"
+          echo "epoch      $(git -C "${GITHUB_WORKSPACE}" log -1 --format=%ct "${TAG}")"
+          # Two empty globs are equal: the comparison must not be satisfiable by the
+          # absence of both wheels, so each side has to be a real digest first.
+          for h in "${published}" "${rebuilt}"; do
+            case "${h}" in
+              *[!0-9a-f]*|"") echo "no es un sha256: '${h}'" >&2; exit 1 ;;
+            esac
+            test "${#h}" -eq 64 || { echo "longitud ${#h}, se esperaba 64: '${h}'" >&2; exit 1; }
+          done
+          test "${published}" = "${rebuilt}"
