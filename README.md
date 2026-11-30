@@ -42,6 +42,13 @@ toolchain — python 3.12, `setuptools` 84.2.1, `wheel` 0.48.0, `SOURCE_DATE_EPO
 commit date; py3.14 builds the same bytes too. The sdist is not reproducible (gzip and tar
 member times) and is pinned by its hash alone.
 
+The subject is discovered, not remembered: every run asks the API for the newest published
+release, so tomorrow's release is attested tomorrow instead of waiting for a hand to edit the
+job. `TAG` in the workflow pins an older release when one has to be re-attested. The job
+refuses rather than passes when the API hands back no release, when the manifest is missing or
+empty, when it names artifacts of another version, when it lists more than one wheel, or when
+a digest is not 64 hex characters.
+
 ## Sample output
 
 Run on the synthetic repository that `--self-test` builds (see [Verify the instrument](#verify-the-instrument)):
