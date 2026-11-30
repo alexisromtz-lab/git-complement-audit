@@ -2,6 +2,12 @@
 # only what a reader can refuse. `SHA256SUMS.txt` sat on the v1.7.0 release with nothing
 # comparing it: a swapped wheel would leave every surface agreeing with itself. This job
 # gives the manifest two readers, and neither of them trusts the checkout.
+#
+# The subject is discovered, not remembered: the newest published release is asked of the
+# API on every run, so a release published tomorrow is attested tomorrow. Hard-coding one
+# tag left every future release unattested until a hand edited this file, which is the same
+# debt the manifest itself used to carry. `TAG` stays as an override for re-attesting an
+# older release after a toolchain change; empty means "ask the API".
 name: verify-release
 
 on:
@@ -18,10 +24,11 @@ jobs:
   verify-release-attestation:
     runs-on: ubuntu-latest
     env:
-      # One subject: the tag under attestation. A new release means bumping this line --
-      # a job that silently followed `latest` would re-attest a different artifact without
-      # anyone choosing to.
-      TAG: v1.7.0
+      # Empty = the newest published release, discovered by the step below. A value here
+      # pins the subject (useful to re-attest an old release); it is never the only way the
+      # job can find work, because a release that needs a hand edit to be measured is a
+      # release measured by memory.
+      TAG: ""
       # Declared toolchain. Measured: with these pins the tag rebuilds byte for byte
       # (sha256 fc30b0fa…, 48608 B, wheel only -- the sdist is not reproducible and is
       # pinned by its hash alone). Pinning keeps a future setuptools from turning this job
@@ -38,16 +45,56 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Resolve the release under attestation
+        run: |
+          if [ -n "${TAG}" ]; then
+            resolved="${TAG}"
+            echo "subject pinned by the workflow: ${resolved}"
+          else
+            api="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/latest"
+            resolved="$(curl -fsSL -H "Accept: application/vnd.github+json" "${api}" \
+              | python -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])')"
+            echo "subject discovered as the newest published release: ${resolved}"
+          fi
+          # An unanswered question must stop the job, not pass it: no tag means no subject,
+          # and a job with no subject would attest nothing while reporting success.
+          case "${resolved}" in
+            ""|null|None)
+              echo "no release to attest: the API answered '${resolved}'" >&2
+              exit 1
+              ;;
+          esac
+          echo "EFFECTIVE_TAG=${resolved}" >> "${GITHUB_ENV}"
+
       - name: Download the assets from the public URL a client would use
         run: |
-          base="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${TAG}"
-          mkdir -p "${RUNNER_TEMP}/release"
-          curl -fsSL -o "${RUNNER_TEMP}/release/SHA256SUMS.txt" "${base}/SHA256SUMS.txt"
-          awk '{print $2}' "${RUNNER_TEMP}/release/SHA256SUMS.txt" \
-            | while read -r asset; do
-                curl -fsSL -o "${RUNNER_TEMP}/release/${asset}" "${base}/${asset}"
-              done
-          ls -l "${RUNNER_TEMP}/release"
+          dir="${RUNNER_TEMP}/release"
+          base="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${EFFECTIVE_TAG}"
+          rm -rf "${dir}"
+          mkdir -p "${dir}"
+          # Every failure below is named. A `curl` that 404s leaves no file, and the rest of
+          # the block would then read that absence as an empty manifest and pass -- measured:
+          # with a nonexistent tag the previous version of this step exited 0.
+          curl -fsSL -o "${dir}/SHA256SUMS.txt" "${base}/SHA256SUMS.txt" \
+            || { echo "no manifest at ${base}/SHA256SUMS.txt" >&2; exit 1; }
+          lines="$(grep -c . "${dir}/SHA256SUMS.txt" || true)"
+          if [ "${lines:-0}" -lt 1 ]; then
+            echo "the manifest names no file: an empty manifest checks itself" >&2
+            exit 1
+          fi
+          # A manifest naming artifacts of another version would verify against itself and
+          # say nothing about the tag under attestation.
+          version="${EFFECTIVE_TAG#v}"
+          while read -r _digest asset; do
+            [ -n "${asset}" ] || continue
+            case "${asset}" in
+              *"${version}"*) ;;
+              *) echo "asset ${asset} does not carry version ${version}" >&2; exit 1 ;;
+            esac
+            curl -fsSL -o "${dir}/${asset}" "${base}/${asset}" \
+              || { echo "asset ${asset} is not downloadable at ${base}" >&2; exit 1; }
+          done < "${dir}/SHA256SUMS.txt"
+          ls -l "${dir}"
 
       - name: Check every downloaded byte against the manifest
         run: |
@@ -58,26 +105,36 @@ jobs:
       - name: Rebuild the wheel from the tag's own tree
         run: |
           python -m pip install --quiet "setuptools==${SETUPTOOLS}" "wheel==${WHEEL}" build
-          git worktree add --detach "${RUNNER_TEMP}/tag-tree" "${TAG}"
+          git worktree add --detach "${RUNNER_TEMP}/tag-tree" "${EFFECTIVE_TAG}"
           cd "${RUNNER_TEMP}/tag-tree"
-          export SOURCE_DATE_EPOCH="$(git -C "${GITHUB_WORKSPACE}" log -1 --format=%ct "${TAG}")"
+          export SOURCE_DATE_EPOCH="$(git -C "${GITHUB_WORKSPACE}" log -1 --format=%ct "${EFFECTIVE_TAG}")"
           python -m build --wheel --no-isolation --outdir "${RUNNER_TEMP}/rebuilt" .
 
       - name: Attest that the rebuilt wheel equals the published one, byte for byte
         run: |
           sha() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
-          published="$(cd "${RUNNER_TEMP}/release" && sha *.whl | cut -d' ' -f1)"
+          manifest="${RUNNER_TEMP}/release/SHA256SUMS.txt"
+          wheels="$(awk '$2 ~ /\.whl$/ {print $2}' "${manifest}")"
+          declared="$(printf '%s\n' "${wheels}" | grep -c . || true)"
+          # One run rebuilds one wheel, so a manifest naming two would let the comparison
+          # pick whichever line came first and stay green over an unattested artifact.
+          if [ "${declared}" -ne 1 ]; then
+            echo "one release, one wheel: the manifest lists ${declared}" >&2
+            exit 1
+          fi
+          published="$(awk -v w="${wheels}" '$2 == w {print $1}' "${manifest}")"
           rebuilt="$(cd "${RUNNER_TEMP}/rebuilt" && sha *.whl | cut -d' ' -f1)"
+          echo "subject    ${EFFECTIVE_TAG}"
           echo "published  ${published}"
           echo "rebuilt    ${rebuilt}"
           echo "toolchain  python 3.12 / setuptools ${SETUPTOOLS} / wheel ${WHEEL}"
-          echo "epoch      $(git -C "${GITHUB_WORKSPACE}" log -1 --format=%ct "${TAG}")"
+          echo "epoch      $(git -C "${GITHUB_WORKSPACE}" log -1 --format=%ct "${EFFECTIVE_TAG}")"
           # Two empty globs are equal: the comparison must not be satisfiable by the
           # absence of both wheels, so each side has to be a real digest first.
           for h in "${published}" "${rebuilt}"; do
             case "${h}" in
-              *[!0-9a-f]*|"") echo "no es un sha256: '${h}'" >&2; exit 1 ;;
+              *[!0-9a-f]*|"") echo "not a sha256: '${h}'" >&2; exit 1 ;;
             esac
-            test "${#h}" -eq 64 || { echo "longitud ${#h}, se esperaba 64: '${h}'" >&2; exit 1; }
+            test "${#h}" -eq 64 || { echo "length ${#h}, expected 64: '${h}'" >&2; exit 1; }
           done
           test "${published}" = "${rebuilt}"
